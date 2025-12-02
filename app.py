@@ -1,250 +1,471 @@
 import streamlit as st
+import sqlite3
 import pandas as pd
-import plotly.express as px
-from datetime import date
-import os
+from datetime import datetime, date, timedelta
+from typing import Optional
+import matplotlib.pyplot as plt
 
-# ---------- File paths ----------
-DATA_FILE = "habit_data.csv"
-HABITS_FILE = "habit_list.csv"
+st.set_page_config(page_title="Habit Tracker", layout="wide")
 
-# ---------- Default habits (from your sheet) ----------
+DB_NAME = "habit_app.db"
+
+# =========================
+# DB HELPERS
+# =========================
+def get_connection():
+    return sqlite3.connect(DB_NAME, check_same_thread=False)
+
+
+def init_db():
+    conn = get_connection()
+    cur = conn.cursor()
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS habits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            habit_name TEXT NOT NULL,
+            habit_date TEXT NOT NULL,
+            status TEXT NOT NULL,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        );
+        """
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def create_user(username: str, password: str) -> bool:
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO users (username, password, created_at) VALUES (?, ?, ?)",
+            (username, password, datetime.utcnow().isoformat()),
+        )
+        conn.commit()
+        conn.close()
+        return True
+    except sqlite3.IntegrityError:
+        return False
+
+
+def verify_user(username: str, password: str) -> bool:
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id FROM users WHERE username = ? AND password = ?",
+        (username, password),
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row is not None
+
+
+def get_user_id(username: str) -> Optional[int]:
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM users WHERE username = ?", (username,))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def add_habit(user_id: int, habit_name: str, habit_date: date, status: str, notes: str):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO habits (user_id, habit_name, habit_date, status, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            user_id,
+            habit_name,
+            habit_date.isoformat(),
+            status,
+            notes,
+            datetime.utcnow().isoformat(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_habits(
+    user_id: int,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> pd.DataFrame:
+    conn = get_connection()
+    cur = conn.cursor()
+
+    if start_date and end_date:
+        cur.execute(
+            """
+            SELECT id, habit_date, habit_name, status, notes
+            FROM habits
+            WHERE user_id = ?
+              AND habit_date BETWEEN ? AND ?
+            ORDER BY habit_date DESC, id DESC
+            """,
+            (user_id, start_date.isoformat(), end_date.isoformat()),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT id, habit_date, habit_name, status, notes
+            FROM habits
+            WHERE user_id = ?
+            ORDER BY habit_date DESC, id DESC
+            """,
+            (user_id,),
+        )
+
+    rows = cur.fetchall()
+    conn.close()
+    return pd.DataFrame(rows, columns=["ID", "Date", "Habit", "Status", "Notes"])
+
+
+def delete_habit_by_name(user_id: int, habit_name: str):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "DELETE FROM habits WHERE user_id = ? AND habit_name = ?",
+        (user_id, habit_name),
+    )
+    conn.commit()
+    conn.close()
+
+
+# =========================
+# DEFAULT HABITS (YOUR LIST)
+# =========================
 DEFAULT_HABITS = [
-    "Wake Up at 7 AM",
+    "Wake Up at 7:00 AM",
     "No Early Phone 1hr",
     "Gym",
     "Drink Protein",
     "Eat on Time",
     "Study Data Science",
-    "Study Gate",
+    "Study GATE",
     "Reduce ScreenTime",
     "Be Happy",
 ]
 
-# ---------- Helpers ----------
-def load_habits():
-    """Load habits and always ensure DEFAULT_HABITS are present."""
-    if os.path.exists(HABITS_FILE):
-        df = pd.read_csv(HABITS_FILE)
-        if "habit" not in df.columns:
-            df = pd.DataFrame(columns=["habit"])
-    else:
-        df = pd.DataFrame(columns=["habit"])
 
-    # normalize
-    if not df.empty:
-        df["habit"] = df["habit"].astype(str).str.strip()
-    else:
-        df = pd.DataFrame(columns=["habit"])
+def ensure_default_habits_exist(user_id: int):
+    """
+    Make sure the 9 Excel-style default habits exist at least once
+    for this user (any date). No duplicates.
+    """
+    conn = get_connection()
+    cur = conn.cursor()
 
-    # add any missing defaults
-    existing = set(df["habit"].tolist())
-    missing = [h for h in DEFAULT_HABITS if h not in existing]
-    if missing:
-        df = pd.concat(
-            [df, pd.DataFrame({"habit": missing})],
-            ignore_index=True
-        )
-        save_habits(df)
-
-    return df
-
-
-def save_habits(df):
-    df.to_csv(HABITS_FILE, index=False)
-
-
-def load_data():
-    if os.path.exists(DATA_FILE):
-        df = pd.read_csv(DATA_FILE, parse_dates=["date"])
-        required_cols = {"date", "habit", "completed"}
-        if not required_cols.issubset(df.columns):
-            df = pd.DataFrame(columns=list(required_cols))
-    else:
-        df = pd.DataFrame(columns=["date", "habit", "completed"])
-    return df
-
-
-def save_data(df):
-    df.to_csv(DATA_FILE, index=False)
-
-
-# ---------- Streamlit App ----------
-st.set_page_config("Habit Tracker", layout="wide")
-
-st.title("✅ Daily Habit Tracker")
-
-# Load current data
-habits_df = load_habits()
-data_df = load_data()
-
-# ---------- Sidebar: manage habits ----------
-with st.sidebar:
-    st.header("⚙️ Manage Habits")
-
-    st.caption("Default habits are pre-added. You can add more or delete any.")
-
-    new_habit = st.text_input("Add new habit")
-    if st.button("Add habit"):
-        new_habit_clean = new_habit.strip()
-        if new_habit_clean:
-            if new_habit_clean in habits_df["habit"].tolist():
-                st.warning("Habit already exists.")
-            else:
-                habits_df = pd.concat(
-                    [habits_df, pd.DataFrame({"habit": [new_habit_clean]})],
-                    ignore_index=True,
-                )
-                save_habits(habits_df)
-                st.success(f"Added habit: {new_habit_clean}")
-        else:
-            st.warning("Please type a habit name before adding.")
-
-    if not habits_df.empty:
-        st.markdown("---")
-        st.caption("Delete a habit (also removes its history).")
-        habit_to_delete = st.selectbox(
-            "Select habit to delete", habits_df["habit"].tolist()
-        )
-        if st.button("Delete selected habit"):
-            habits_df = habits_df[habits_df["habit"] != habit_to_delete]
-            save_habits(habits_df)
-
-            # remove from data as well
-            data_df = data_df[data_df["habit"] != habit_to_delete]
-            save_data(data_df)
-
-            st.success(f"Deleted habit: {habit_to_delete}")
-
-    st.markdown("---")
-    st.caption("Tip: open this page on your phone and tick habits every day!")
-
-# ---------- Main: select date & tick habits ----------
-st.subheader("📅 Today’s Habits")
-
-selected_date = st.date_input("Select date", value=date.today())
-
-if habits_df.empty:
-    st.info("No habits yet. Add some habits in the left sidebar to get started.")
-else:
-    # Get existing data for this day
-    if not data_df.empty:
-        data_df["date"] = pd.to_datetime(data_df["date"]).dt.date
-        today_rows = data_df[data_df["date"] == selected_date]
-    else:
-        today_rows = pd.DataFrame(columns=["date", "habit", "completed"])
-
-    completed_today = set(
-        today_rows.loc[today_rows["completed"] == 1, "habit"].tolist()
+    cur.execute(
+        "SELECT DISTINCT habit_name FROM habits WHERE user_id = ?",
+        (user_id,),
     )
+    existing = {row[0] for row in cur.fetchall()}
 
-    st.write("Tick the habits you completed for this day:")
+    today = date.today()
 
-    habit_status = {}
-    for habit in habits_df["habit"]:
-        default = habit in completed_today
-        habit_status[habit] = st.checkbox(habit, value=default)
+    for habit in DEFAULT_HABITS:
+        if habit not in existing:
+            cur.execute(
+                """
+                INSERT INTO habits (user_id, habit_name, habit_date, status, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    habit,
+                    today.isoformat(),
+                    "Pending",
+                    "Default habit",
+                    datetime.utcnow().isoformat(),
+                ),
+            )
+
+    conn.commit()
+    conn.close()
+
+
+# =========================
+# AUTH PAGES
+# =========================
+def show_login_page():
+    st.title("🔐 Habit Tracker - Login")
+
+    if "logged_in" not in st.session_state:
+        st.session_state.logged_in = False
+        st.session_state.username = None
+
+    login_tab, signup_tab = st.tabs(["Login", "Create new account"])
+
+    with login_tab:
+        st.subheader("Login to your account")
+        with st.form("login_form"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Login")
+
+        if submitted:
+            if verify_user(username, password):
+                st.session_state.logged_in = True
+                st.session_state.username = username
+                st.success(f"Welcome back, **{username}** 🎉")
+                st.rerun()
+            else:
+                st.error("❌ Invalid username or password")
+
+    with signup_tab:
+        st.subheader("Create a new account")
+        with st.form("signup_form"):
+            new_username = st.text_input("Choose a username")
+            new_password = st.text_input("Choose a password", type="password")
+            confirm_password = st.text_input("Confirm password", type="password")
+            submitted_signup = st.form_submit_button("Create account")
+
+        if submitted_signup:
+            if not new_username or not new_password:
+                st.error("Username and password are required.")
+            elif new_password != confirm_password:
+                st.error("Passwords do not match.")
+            else:
+                ok = create_user(new_username, new_password)
+                if ok:
+                    st.success("✅ Account created! Now login from the *Login* tab.")
+                else:
+                    st.error("⚠️ Username already exists.")
+
+
+# =========================
+# HABIT PAGE (LIKE YOUR UI)
+# =========================
+def show_habit_page():
+    username = st.session_state.username
+    user_id = get_user_id(username)
+    if user_id is None:
+        st.error("User not found. Please login again.")
+        return
+
+    # Always make sure default habits exist at least once
+    ensure_default_habits_exist(user_id)
+
+    # ----- SIDEBAR -----
+    with st.sidebar:
+        st.title("⚙️ Manage Habits")
+        st.write("Default habits are pre-added. You can add more or delete any.")
+
+        # Add new habit
+        new_habit = st.text_input("Add new habit")
+        if st.button("Add habit"):
+            if new_habit.strip():
+                add_habit(
+                    user_id,
+                    new_habit.strip(),
+                    date.today(),
+                    "Pending",
+                    "Added manually",
+                )
+                st.success("Habit added!")
+                st.rerun()
+
+        st.divider()
+
+        # Delete habit (all history)
+        all_df_for_sidebar = get_habits(user_id)
+        habit_list = (
+            sorted(all_df_for_sidebar["Habit"].unique().tolist())
+            if not all_df_for_sidebar.empty
+            else []
+        )
+        if habit_list:
+            delete_name = st.selectbox("Select habit to delete", habit_list)
+            if st.button("Delete selected habit"):
+                delete_habit_by_name(user_id, delete_name)
+                st.success("Habit deleted (all its history removed).")
+                st.rerun()
+
+        st.divider()
+        st.write(f"👤 Logged in as **{username}**")
+        if st.button("Logout"):
+            st.session_state.clear()
+            st.rerun()
+
+        st.write("© 2025 Habit Tracker App\nDeveloped by AK")
+
+    # ----- MAIN AREA -----
+    st.title("✅ Daily Habit Tracker")
+    st.subheader("📅 Today’s Habits")
+
+    selected_date = st.date_input("Select date", value=date.today())
+
+    # Get all habits for this user (after defaults ensured)
+    df_all = get_habits(user_id)
+
+    if df_all.empty:
+        st.info("No habits yet. Try adding one from the sidebar.")
+        return
+
+    # 👉 KEY FIX: ensure EVERY habit has a row for the selected date
+    all_habit_names = sorted(df_all["Habit"].unique().tolist())
+
+    df_day = df_all[df_all["Date"] == selected_date.isoformat()]
+    existing_today = set(df_day["Habit"])
+
+    missing_today = [h for h in all_habit_names if h not in existing_today]
+
+    if missing_today:
+        conn = get_connection()
+        cur = conn.cursor()
+        for h in missing_today:
+            cur.execute(
+                """
+                INSERT INTO habits (user_id, habit_name, habit_date, status, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    h,
+                    selected_date.isoformat(),
+                    "Pending",
+                    "",
+                    datetime.utcnow().isoformat(),
+                ),
+            )
+        conn.commit()
+        conn.close()
+        # reload for that date
+        df_all = get_habits(user_id)
+        df_day = df_all[df_all["Date"] == selected_date.isoformat()]
+
+    st.markdown("Tick the habits you completed for this day:")
+
+    checked_status = {}
+    # sort df_day by Habit name so order is nice
+    df_day = df_day.sort_values("Habit")
+    for _, row in df_day.iterrows():
+        checked_status[row["ID"]] = st.checkbox(
+            row["Habit"],
+            value=(row["Status"] == "Done"),
+            key=f"habit_{row['ID']}",
+        )
 
     if st.button("💾 Save today’s progress"):
-        # Remove old records for this date
-        if not data_df.empty:
-            data_df = data_df[data_df["date"] != selected_date]
-
-        # Add new rows
-        new_rows = []
-        for habit, done in habit_status.items():
-            new_rows.append(
-                {"date": selected_date, "habit": habit, "completed": int(done)}
+        conn = get_connection()
+        cur = conn.cursor()
+        for hid, is_done in checked_status.items():
+            status = "Done" if is_done else "Pending"
+            cur.execute(
+                "UPDATE habits SET status = ? WHERE id = ?",
+                (status, hid),
             )
-        data_df = pd.concat([data_df, pd.DataFrame(new_rows)], ignore_index=True)
+        conn.commit()
+        conn.close()
+        st.success("Today’s progress saved!")
+        st.rerun()
 
-        # Save
-        save_data(data_df)
-        st.success("Today's habits saved!")
+    st.divider()
 
-# ---------- Analytics & charts ----------
-st.markdown("---")
-st.subheader("📊 Progress Dashboard")
+    # =========================
+    # VISUALIZATIONS
+    # =========================
+    st.subheader("📊 Your Progress")
 
-if data_df.empty or habits_df.empty:
-    st.info("Track some days first to see your progress dashboard.")
-else:
-    # Prepare data
-    data_df["date"] = pd.to_datetime(data_df["date"]).dt.date
-    overall_completion = data_df["completed"].mean() * 100
+    vis_df = get_habits(user_id)
+    if vis_df.empty:
+        st.info("No data yet. Save at least one day to see charts.")
+        return
 
-    # Habit-level summary
-    habit_summary = (
-        data_df.groupby("habit")["completed"]
-        .agg(["sum", "count"])
-        .reset_index()
-        .rename(columns={"sum": "days_done", "count": "total_days"})
-    )
-    habit_summary["percent"] = (
-        habit_summary["days_done"] / habit_summary["total_days"] * 100
-    )
+    vis_df["Date"] = pd.to_datetime(vis_df["Date"])
 
-    best_row = habit_summary.sort_values("percent", ascending=False).iloc[0]
-    worst_row = habit_summary.sort_values("percent").iloc[0]
-
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Overall completion", f"{overall_completion:.1f}%")
-    col2.metric("Best habit", best_row["habit"], f"{best_row['percent']:.1f}%")
-    col3.metric("Worst habit", worst_row["habit"], f"{worst_row['percent']:.1f}%")
-
-    st.markdown("### 🧍 Habit performance")
-
-    fig_bar = px.bar(
-        habit_summary,
-        x="habit",
-        y="percent",
-        text="percent",
-        labels={"habit": "Habit", "percent": "Completion (%)"},
-        title="Completion % per habit",
-    )
-    fig_bar.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
-    fig_bar.update_yaxes(range=[0, 100])
-    st.plotly_chart(fig_bar, use_container_width=True)
-
-    st.markdown("### 📈 Daily completion trend")
-
-    daily_summary = (
-        data_df.groupby("date")["completed"].mean().reset_index(name="percent")
-    )
-    daily_summary["percent"] *= 100
-
-    fig_line = px.line(
-        daily_summary,
-        x="date",
-        y="percent",
-        markers=True,
-        labels={"date": "Date", "percent": "Completion (%)"},
-        title="Overall daily completion %",
-    )
-    fig_line.update_yaxes(range=[0, 100])
-    st.plotly_chart(fig_line, use_container_width=True)
-
-    st.markdown("### 🎯 Individual habit progress")
-
-    selected_habit = st.selectbox(
-        "Select a habit", habit_summary["habit"].tolist()
+    # Line chart: completion %
+    completion_by_day = (
+        vis_df.assign(DoneFlag=vis_df["Status"].eq("Done"))
+        .groupby("Date")["DoneFlag"]
+        .mean()
+        .mul(100)
+        .reset_index(name="Completion %")
     )
 
-    habit_data = data_df[data_df["habit"] == selected_habit].copy()
-    habit_daily = (
-        habit_data.groupby("date")["completed"].mean().reset_index(name="percent")
-    )
-    habit_daily["percent"] *= 100
+    st.markdown("**Daily Completion %**")
+    st.line_chart(completion_by_day.set_index("Date"))
 
-    fig_habit = px.line(
-        habit_daily,
-        x="date",
-        y="percent",
-        markers=True,
-        labels={"date": "Date", "percent": "Completion (%)"},
-        title=f"{selected_habit} – daily completion %",
-    )
-    fig_habit.update_yaxes(range=[0, 100])
-    st.plotly_chart(fig_habit, use_container_width=True)
+    # Pie chart: status distribution (small)
+    st.markdown("**Overall Habit Status**")
+    status_counts = vis_df["Status"].value_counts()
 
-    st.caption("Data is stored locally in habit_data.csv and habit_list.csv.")
+    colors = {
+    "Completed": "#4CAF50",   # green
+    "Pending": "#FFC107",     # yellow
+    "Missed": "#F44336",      # red
+    "Done": "#4CAF50",        # green
+    }
+
+    
+    fig, ax = plt.subplots(figsize=(2,2))
+
+    # ✅ Set BLACK background
+    fig.patch.set_facecolor("black")
+    ax.set_facecolor("black")
+
+    # ✅ Donut chart
+    wedges, texts, autotexts = ax.pie(
+        status_counts.values,
+        labels=status_counts.index,
+        autopct="%1.0f%%",
+        startangle=90,
+        colors=[colors.get(s, "#9E9E9E") for s in status_counts.index],
+        wedgeprops={"width": 0.4}   # donut thickness
+    )   
+
+    # ✅ Make all text WHITE
+    for text in texts + autotexts:
+        text.set_color("white")
+
+    ax.axis("equal")
+
+    # ✅ Center text (Total habits)
+    ax.text(
+        0, 0,
+        f"{status_counts.sum()}\nTotal",
+        ha="center",
+        va="center",
+        fontsize=10,
+        color="white"
+    )
+
+    # ✅ Display in Streamlit
+    st.pyplot(fig, transparent=True)
+
+
+# =========================
+# MAIN
+# =========================
+def main():
+    init_db()
+    if "logged_in" not in st.session_state or not st.session_state.logged_in:
+        show_login_page()
+    else:
+        show_habit_page()
+
+
+if __name__ == "__main__":
+    main()
